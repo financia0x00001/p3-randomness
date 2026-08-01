@@ -12,6 +12,7 @@ tracker.py — 长期预测-执行追踪系统
 """
 
 import sqlite3
+import re
 from pathlib import Path
 from datetime import datetime
 
@@ -184,21 +185,23 @@ def add_actual(execution_id, issue, actual_bet, followed_recommendation,
 def update_hit_result(execution_id, actual_number, hit_result, reward=0.0):
     """
     更新命中结果和奖金（开奖后补充）
-
-    Args:
-        execution_id: 执行记录ID
-        actual_number: 开奖号码
-        hit_result: 命中结果
-        reward: 中奖金额
+    profit 在 Python 中预先计算，避免 SQLite SET 子句使用旧值的问题。
     """
     conn = get_conn()
     c = conn.cursor()
     try:
+        c.execute("SELECT actual_bet FROM actual_log WHERE id = ?", (execution_id,))
+        row = c.fetchone()
+        if row is None:
+            print(f"[WARN] 执行记录#{execution_id} 不存在")
+            return
+        actual_bet = row[0]
+        profit = reward - actual_bet
         c.execute("""
         UPDATE actual_log
-        SET actual_number = ?, hit_result = ?, reward = ?, profit = reward - actual_bet
+        SET actual_number = ?, hit_result = ?, reward = ?, profit = ?
         WHERE id = ?
-        """, (actual_number, hit_result, reward, execution_id))
+        """, (actual_number, hit_result, reward, profit, execution_id))
         conn.commit()
         print(f"[OK] 命中结果已更新: 执行记录#{execution_id}")
     except Exception as e:
@@ -214,15 +217,15 @@ def add_bankroll_transaction(issue, transaction_type, amount, description=''):
     Args:
         issue: 期号
         transaction_type: deposit/bet/win
-        amount: 金额（正数为存入，负数为支出）
+        amount: 金额（正数为存入/中奖，负数为支出）
         description: 描述
     """
     conn = get_conn()
     c = conn.cursor()
     try:
-        # 获取当前余额
+        # 计算本笔交易后的累计余额
         c.execute("SELECT COALESCE(SUM(amount), 0) FROM bankroll")
-        current_balance = c.fetchone()[0] + amount
+        balance_after = c.fetchone()[0] + amount
 
         c.execute("""
         INSERT INTO bankroll
@@ -233,15 +236,393 @@ def add_bankroll_transaction(issue, transaction_type, amount, description=''):
             datetime.now().strftime('%Y-%m-%d'),
             transaction_type,
             amount,
-            amount,
+            balance_after,
             description,
         ))
         conn.commit()
-        print(f"[OK] 资金流水已保存: {transaction_type} {amount}元, 余额{amount}")
+        print(f"[OK] 资金流水已保存: {transaction_type} {amount:+.0f}元, 余额{balance_after:.0f}元")
     except Exception as e:
         print(f"[WARN] 资金流水保存失败: {e}")
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# 开奖形态识别 & 命中判定（组六/组三/直选/豹子）
+# ---------------------------------------------------------------------------
+
+REWARD_MAP = {
+    'zu6': 173,
+    'zu3': 346,
+    'direct': 1040,
+}
+
+
+def normalize_digits(value):
+    """
+    将任意输入标准化为长度为 3 的数字串，便于后续判定。
+
+    >>> normalize_digits('305')          -> '305'
+    >>> normalize_digits('3,0,5')        -> '305'
+    >>> normalize_digits([3, 0, 5])      -> '305'
+    """
+    if isinstance(value, (list, tuple, set)):
+        raw = ''.join(str(int(x)) for x in value)
+    elif value is None:
+        raw = ''
+    else:
+        raw = str(value)
+
+    # 允许 "3-0-5"、"3,0,5"、"3 0 5" 这类写法
+    cleaned = re.sub(r'\D', '', raw)
+
+    if len(cleaned) < 3:
+        raise ValueError(f"无法从 {value!r} 中解析出3位开奖号码")
+    if len(cleaned) > 3:
+        cleaned = cleaned[-3:]
+    return cleaned
+
+
+def classify_open_form(number):
+    """
+    判断排列三开奖形态：组六 / 组三 / 豹子。
+
+    规则：
+    - 3个互不相同的数字 → 组六
+    - 有且仅有2种数字（含一对） → 组三
+    - 3个数字全部相同 → 豹子
+    """
+    num = normalize_digits(number)
+    uniq = len(set(num))
+    if uniq == 1:
+        return '豹子'
+    if uniq == 2:
+        return '组三'
+    return '组六'
+
+
+def _detect_bet_type(text=''):
+    """
+    尝试从 user_note / bet_recommendation 推断投注形态。
+
+    返回:
+        'zu6'  /  'zu3'  /  'direct'  /  None
+    """
+    s = text or ''
+    lower = s.lower()
+
+    if '直选' in lower or 'zx' in lower:
+        return 'direct'
+    if '组三' in lower or '组选3' in lower or 'zu3' in lower:
+        return 'zu3'
+    if '组六' in lower or '组选6' in lower or 'zu6' in lower:
+        return 'zu6'
+
+    return None
+
+
+def parse_predict_nums(value):
+    """
+    解析预测6码（兼容数据库存法 "5,0,8,3,4,1" 与列表/元组）。
+    """
+    if value is None:
+        return set()
+    if isinstance(value, (list, tuple, set)):
+        nums = {int(x) % 10 for x in value if str(x).strip().isdigit()}
+        return nums
+
+    s = str(value)
+    parts = re.split(r'[,，\s]+', s.strip())
+    nums = set()
+    for p in parts:
+        p = p.strip()
+        if not p:
+            continue
+        if p.isdigit():
+            nums.add(int(p) % 10)
+        else:
+            # 兼容 "[5, 0, 8]" 格式
+            sub = re.findall(r'\d+', p)
+            for d in sub:
+                nums.add(int(d) % 10)
+    return nums
+
+
+def _hit_direct(number, predicted_nums):
+    """
+    判定直选命中。
+
+    支持两种约定：
+      - predicted_nums = "3,0,5" / [3, 0, 5] 恰好 3 位时，当作直选单式，逐位比对；
+      - 其他格式（如 6 码列表/字符串）当作全位共享的直选复式，要求每位数字都在候选集中。
+    """
+    if predicted_nums is None:
+        raise ValueError("直选判定需要传入 predicted_nums")
+
+    if isinstance(predicted_nums, (list, tuple, set)):
+        digits = ''.join(str(int(x)) for x in predicted_nums)
+    else:
+        digits = ''.join(re.findall(r'\d+', str(predicted_nums)))
+
+    pred_set = {int(ch) for ch in digits}
+
+    if len(digits) == 3:
+        return digits == number
+
+    return all(int(ch) in pred_set for ch in number)
+
+
+def judge_bet_hit(actual_number, predicted_nums=None,
+                  bet_type=None,
+                  user_note='', bet_recommendation=''):
+    """
+    判定一次投注是否命中。
+
+    参数:
+        actual_number:    开奖号码，如 '305'
+        predicted_nums:   投注号码集合，如 '5,0,8,3,4,1' 或 [5,0,8,3,4,1]
+        bet_type:         投注形态，'zu6' / 'zu3' / 'direct' / None(自动推断)
+        user_note:        actual_log.user_note，辅助自动推断
+        bet_recommendation:prediction_log.bet_recommendation，辅助自动推断
+
+    返回:
+        dict:
+        {
+            'form':           '组六' / '组三' / '豹子',
+            'bet_type':       'zu6' / 'zu3' / 'direct',
+            'hit':            bool,
+            'hit_result':     str,
+            'reward':         float,
+            'matched_digits': list[int],
+            'missed_digits':  list[int],
+        }
+    """
+    number = normalize_digits(actual_number)
+    form = classify_open_form(number)
+
+    # 若调用方没显式传 bet_type，则从备注推断；仍无法推断则按 CLAUDE.md 默认策略为组六复式
+    bt = bet_type
+    if not bt or bt in ('auto', '自动'):
+        bt = (
+            _detect_bet_type(user_note)
+            or _detect_bet_type(bet_recommendation)
+            or 'zu6'
+        )
+
+    # 提取开奖号码中参与判定的“目标数字”
+    if bt == 'direct':
+        hit = _hit_direct(number, predicted_nums)
+        label = '直选中' if hit else f'直选未中(开奖{form})'
+        matched = [int(ch) for ch in number] if hit else []
+        missed = [] if hit else [int(ch) for ch in number]
+
+    elif bt == 'zu3':
+        # 组三复式：开奖必须为组三，且组三中出现的两种数字均在预测集内
+        pred_set = parse_predict_nums(predicted_nums) if predicted_nums is not None else set()
+        unique_in_open = sorted(set(number))
+        matched = [int(d) for d in unique_in_open if int(d) in pred_set]
+        missed = [int(d) for d in unique_in_open if int(d) not in pred_set]
+
+        if form == '组三' and not missed:
+            label = '组三命中'
+            hit = True
+        elif form == '组三':
+            label = '组三未中'
+            hit = False
+        elif form == '豹子':
+            label = '组三未中(开奖豹子)'
+            hit = False
+        else:
+            label = '组三未中(开奖组六)'
+            hit = False
+
+    else:
+        # 组六复式（默认）
+        pred_set = parse_predict_nums(predicted_nums) if predicted_nums is not None else set()
+        if not pred_set:
+            # 无可参考号码，退回逐位统计
+            label = f'无法判定({form})'
+            hit = False
+            return {
+                'form': form,
+                'bet_type': bt,
+                'hit': hit,
+                'hit_result': label,
+                'reward': 0.0,
+                'matched_digits': [],
+                'missed_digits': [],
+            }
+
+        if form != '组六':
+            # 组六复式只覆盖组六形态开奖；组三/豹子均不中奖
+            label = f'组六未中(开奖{form})'
+            hit = False
+            reward = 0.0
+            return {
+                'form': form,
+                'bet_type': bt,
+                'hit': hit,
+                'hit_result': label,
+                'reward': reward,
+                'matched_digits': [],
+                'missed_digits': [],
+            }
+
+        unique_in_open = sorted(set(number))
+        matched = [int(d) for d in unique_in_open if int(d) in pred_set]
+        missed = [int(d) for d in unique_in_open if int(d) not in pred_set]
+
+        if not missed:
+            label = '组六命中'
+            hit = True
+        else:
+            label = '组六未中'
+            hit = False
+
+    reward = REWARD_MAP[bt] if hit else 0.0
+
+    return {
+        'form': form,
+        'bet_type': bt,
+        'hit': hit,
+        'hit_result': label,
+        'reward': reward,
+        'matched_digits': matched,
+        'missed_digits': missed,
+    }
+
+
+def auto_update_hit_result(execution_id, actual_number, bet_type='auto'):
+    """
+    自动关联 prediction_log，推断投注形态并更新开奖/命中/奖金/盈亏。
+
+    比手动 update_hit_result 更省心：只需要传入 execution_id 和 actual_number。
+    """
+    conn = get_conn()
+    c = conn.cursor()
+    try:
+        c.execute("""
+            SELECT al.id, al.issue, al.actual_bet, al.user_note,
+                   pl.nums, pl.bet_recommendation
+            FROM actual_log al
+            JOIN prediction_log pl ON pl.id = al.prediction_id
+            WHERE al.id = ?
+        """, (execution_id,))
+        row = c.fetchone()
+        if not row:
+            print(f"[WARN] 执行记录#{execution_id} 不存在")
+            return None
+
+        _rid, _issue, actual_bet, user_note, pred_nums_raw, pred_rec = row
+        inferred_type = (
+            bet_type if bet_type not in ('auto', '自动')
+            else (_detect_bet_type(user_note) or _detect_bet_type(pred_rec) or 'zu6')
+        )
+
+        judged = judge_bet_hit(
+            actual_number=actual_number,
+            predicted_nums=pred_nums_raw,
+            bet_type=inferred_type,
+            user_note=user_note,
+            bet_recommendation=pred_rec,
+        )
+
+        reward = judged['reward']
+        profit = reward - (actual_bet or 0)
+
+        c.execute("""
+            UPDATE actual_log
+               SET actual_number = ?,
+                   hit_result = ?,
+                   reward = ?,
+                   profit = ?
+             WHERE id = ?
+        """, (actual_number, judged['hit_result'], reward, profit, execution_id))
+
+        conn.commit()
+
+        print(
+            f"[OK] 自动判定完成: 执行记录#{execution_id} "
+            f"-> {judged['hit_result']} | 盈亏{profit:+.0f}元"
+        )
+        return judged
+
+    except Exception as e:
+        print(f"[FAIL] 自动判定执行记录#{execution_id} 失败: {e}")
+        return None
+    finally:
+        conn.close()
+
+
+def _run_tests():
+    """内建轻量级回归测试"""
+
+    # ---- classify_open_form ----
+    assert classify_open_form('305') == '组六'
+    assert classify_open_form('719') == '组六'
+    assert classify_open_form('595') == '组三'
+    assert classify_open_form('888') == '豹子'
+    assert classify_open_form('12,3,4') == '组六'
+    assert classify_open_form([7, 0, 1]) == '组六'
+
+    # ---- 默认按组六复式判定（CLAUDE.md 中的推荐策略） ----
+
+    # 2026199 开奖 305, 预测 [5,0,8,3,4,1] → 3/0/5 全在 → 命中组六
+    r = judge_bet_hit('305', '5,0,8,3,4,1')
+    assert r['form'] == '组六', r
+    assert r['bet_type'] == 'zu6', r
+    assert r['hit'] is True, r
+    assert r['hit_result'] == '组六命中', r
+    assert r['reward'] == 173, r
+    assert sorted(r['matched_digits']) == [0, 3, 5], r
+    assert r['missed_digits'] == [], r
+
+    # 2026195 开奖 595, 预测 [3,8,7,1,0,4] → 不含5/9 → 未中，且开奖为组三
+    r = judge_bet_hit('595', '3,8,7,1,0,4')
+    assert r['form'] == '组三', r
+    assert r['bet_type'] == 'zu6', r
+    assert r['hit'] is False, r
+    assert r['hit_result'] == '组六未中(开奖组三)', r
+    assert r['reward'] == 0, r
+    assert r['missed_digits'] == [], r
+
+    # 用户从 note 里标注了“组三”或 “zu3”，应自动使用组三规则
+    r = judge_bet_hit('595', '5,9,0,3,2,1', user_note='投注组三复式 59')
+    assert r['bet_type'] == 'zu3', r
+    assert r['hit'] is True, r
+    assert r['hit_result'] == '组三命中', r
+    assert r['reward'] == 346, r
+
+    # 直选标记：用户备注含“直选”
+    r = judge_bet_hit('305', '3,0,5', bet_type='direct')
+    assert r['bet_type'] == 'direct', r
+    assert r['hit'] is True, r
+    assert r['reward'] == 1040, r
+
+    r = judge_bet_hit('305', '3,1,5', bet_type='direct')
+    assert r['bet_type'] == 'direct', r
+    assert r['hit'] is False, r
+    assert r['reward'] == 0, r
+
+    # 格式兼容性
+    r = judge_bet_hit('305', '[5, 0, 8, 3, 4, 1]')
+    assert r['hit'] is True, r
+
+    r = judge_bet_hit('305', [5, 0, 8, 3, 4, 1])
+    assert r['hit'] is True, r
+
+    # ---- 边界/异常 ----
+    try:
+        normalize_digits('30')
+        raise AssertionError("normalize_digits 应该对长度不足3报错")
+    except ValueError:
+        pass
+
+    print("[OK] 命中判定逻辑自测通过")
+
+
+if __name__ == '__main__':
+    _run_tests()
 
 
 def get_tracking_summary():
@@ -316,7 +697,7 @@ def print_tracking_summary():
     print(f"未跟随建议: {summary['not_followed_count']}次")
     print(f"总投注金额: {summary['total_bet']:.0f}元")
     print(f"总中奖金额: {summary['total_reward']:.0f}元")
-    print(f"总盈亏: {summary['total_profit']:.0f}元")
+    print(f"总盈亏: {summary['total_profit']:.2f}元")
 
     if summary['latest']:
         issue, nums, conf, rec, actual_bet, followed, open_num, hit = summary['latest']
@@ -333,7 +714,7 @@ def print_tracking_summary():
 
 
 def _parse_17500_text(text):
-    """解析17500 ASC 格式文本，返回 [(issue, number), ...]"""
+    """解析17500 ASC格式文本，返回 [(issue, number), ...]"""
     records = []
     for line in text.strip().split('\n'):
         parts = line.strip().split()
@@ -361,14 +742,75 @@ def _get_local_latest():
     return None
 
 
+def _load_local_issues_set():
+    """返回本地txt中已有的期号集合，用于去重判断"""
+    if not HISTORY_TXT.exists():
+        return set()
+    seen = set()
+    try:
+        with open(HISTORY_TXT, 'r', encoding='utf-8') as f:
+            for line in f:
+                parts = line.strip().split()
+                if parts:
+                    seen.add(parts[0])
+    except Exception:
+        return set()
+    return seen
+
+
+def _append_missing_to_txt(missing_records, raw_text):
+    """幂等追加：只写入本地txt中缺失的期号，避免重复"""
+    seen = _load_local_issues_set()
+    lines_by_issue = {}
+    for line in raw_text.strip().split('\n'):
+        parts = line.strip().split()
+        if len(parts) >= 5:
+            lines_by_issue[parts[0]] = line.strip()
+
+    to_write = []
+    for issue, _number in missing_records:
+        if issue not in seen and issue in lines_by_issue:
+            to_write.append(lines_by_issue[issue])
+
+    if not to_write:
+        print("[OK] 本地txt已是最新，无需追加")
+        return 0
+
+    try:
+        with open(HISTORY_TXT, 'a', encoding='utf-8') as f:
+            for line in to_write:
+                f.write(line + '\n')
+        return len(to_write)
+    except Exception as e:
+        print(f"[FAIL] txt写入失败: {e}")
+        return 0
+
+
 def _get_db_latest():
-    """获取数据库最新期号，返回 (issue, number) 或 None"""
-    conn = sqlite3.connect(str(BASE_DIR / "config.db"))
-    c = conn.cursor()
-    c.execute("SELECT issue, number FROM history ORDER BY issue DESC LIMIT 1")
-    row = c.fetchone()
-    conn.close()
-    return row
+    """获取config.db中的最新期号，用于辅助判断"""
+    db_path = BASE_DIR / "config.db"
+    if not db_path.exists():
+        return None
+    try:
+        conn = sqlite3.connect(str(db_path))
+        c = conn.cursor()
+        tables = [row[0] for row in c.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+        if "history" not in tables:
+            conn.close()
+            return None
+        cols = [row[1] for row in c.execute("PRAGMA table_info(history)").fetchall()]
+        col_names = [c_name for c_name, *_ in cols]
+        if "issue" not in col_names or "number" not in col_names:
+            conn.close()
+            return None
+        c.execute("SELECT issue, number FROM history ORDER BY issue DESC LIMIT 1")
+        row = c.fetchone()
+        conn.close()
+        return row
+    except Exception as e:
+        print(f"[WARN] 读取config.db失败: {e}")
+        return None
 
 
 def sync_latest():
@@ -402,7 +844,6 @@ def sync_latest():
 
     if r is None or r.status_code != 200 or not remote_records:
         print("[FAIL] 17500多次请求均失败，回退到本地txt检查")
-        # 回退：仅用本地txt判断
         local_txt_latest = _get_local_latest()
         if local_txt_latest:
             return 0, local_txt_latest, local_txt_latest
@@ -418,14 +859,14 @@ def sync_latest():
         missing_records = remote_records
     elif local_txt_latest[0] == remote_latest[0]:
         print(f"[OK] 本地txt已是最新: {local_txt_latest[0]}")
-        # 但仍需确保数据库也有这些数据
+        # 检查数据库是否有这些数据
         local_db_latest = _get_db_latest()
         if local_db_latest and local_db_latest[0] == remote_latest[0]:
             print("[OK] 数据库已是最新")
             return 0, local_txt_latest, remote_latest
         else:
-            print("[INFO] 数据库落后，开始同步数据库...")
-            missing_records = remote_records
+            print("[INFO] 数据库落后，但txt已是最新")
+            return 0, local_txt_latest, remote_latest
     else:
         print(f"[LOCAL] 本地txt最新: {local_txt_latest[0]}")
         missing_records = [
@@ -439,20 +880,9 @@ def sync_latest():
 
     print(f"[SYNC] 需要同步 {len(missing_records)} 期...")
 
-    # 3. 追加到txt
-    try:
-        with open(HISTORY_TXT, 'a', encoding='utf-8') as f:
-            for issue, number in missing_records:
-                # 从17500原始文本中提取完整行（包含日期等）
-                for raw_line in r.text.strip().split('\n'):
-                    parts = raw_line.strip().split()
-                    if len(parts) >= 5 and parts[0] == issue:
-                        f.write(raw_line.strip() + '\n')
-                        break
-        print(f"[OK] txt已追加 {len(missing_records)} 期")
-    except Exception as e:
-        print(f"[FAIL] txt写入失败: {e}")
-        return 0, local_txt_latest, remote_latest
+    # 3. 幂等追加到txt
+    inserted_txt = _append_missing_to_txt(missing_records, r.text)
+    print(f"[OK] txt已追加 {inserted_txt} 期")
 
     # 4. 同步到数据库
     try:
@@ -479,7 +909,7 @@ def sync_latest():
     new_local = _get_local_latest()
     print(f"[OK] 同步完成! 最新: {new_local[0]} ({new_local[1]})")
     print("=" * 60)
-    return len(missing_records), new_local, remote_latest
+    return inserted_txt, new_local, remote_latest
 
 
 def check_and_sync_before_predict():
@@ -496,7 +926,7 @@ def check_and_sync_before_predict():
         print("[FAIL] 无法获取本地数据，请先准备历史开奖文件")
         return False, None, None
 
-    # 检查数据是否够预测（至少需要一定数量）
+    # 检查数据是否够预测
     txt_exists = HISTORY_TXT.exists()
     if not txt_exists:
         print("[FAIL] 本地历史文件不存在")
