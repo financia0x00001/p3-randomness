@@ -1,0 +1,50 @@
+# Python 缓存
+__pycache__/
+*.pyc
+*.pyo
+
+# 数据库（含个人投注记录、资金流水）
+*.db
+*.db.bak
+*.sqlite
+*.sqlite3
+
+# 开奖历史原始数据
+*开奖历史*.txt
+*_before_dedup.txt
+*_new.txt
+
+# 分析结果 JSON（体积大且为中间产物）
+*_results.json
+*_analysis.json
+*backward_analysis*.json
+*pattern_analysis*.json
+*v11_*optimization*.json
+all_pattern_analysis_results.json
+condition_analysis_results.json
+multi_model_consensus_result.json
+strategy_backtest_results.json
+v12_backtest_results.json
+v13_1_backtest_result.json
+v11_optimization_results.json
+
+# 一次性调试/临时文件
+nul
+s.txt
+yhfa.txt
+analysis_output.txt
+prediction_summary.txt
+prediction_*.md
+verify_report_20.txt
+
+# 日志
+logs/
+*.log
+
+# 个人/敏感目录
+data_4cpEA/
+tools_Fbe76/
+
+# 本地配置
+.git/config.local
+*.local
